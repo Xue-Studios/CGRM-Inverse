@@ -86,6 +86,25 @@ struct Prim {
     angle: f64,
     alpha: f64,
     rgb: [f64; 3],
+    /// Optional 3D lighting gradient color delta along `light_ang` (zero for flat shapes)
+    grad_rgb: [f64; 3],
+    light_ang: f64,
+}
+
+#[inline]
+fn prim_color_at(p: &Prim, x: f64, y: f64) -> [f64; 3] {
+    let g_mag = p.grad_rgb[0].abs() + p.grad_rgb[1].abs() + p.grad_rgb[2].abs();
+    if g_mag < 1e-4 {
+        return p.rgb;
+    }
+    let (ls, lc) = p.light_ang.sin_cos();
+    let r_scale = p.rx.max(p.ry).max(0.05);
+    let t = (((x - p.cx) * lc + (y - p.cy) * ls) / r_scale).clamp(-1.0, 1.0);
+    [
+        (p.rgb[0] + p.grad_rgb[0] * t).clamp(0.0, 1.0),
+        (p.rgb[1] + p.grad_rgb[1] * t).clamp(0.0, 1.0),
+        (p.rgb[2] + p.grad_rgb[2] * t).clamp(0.0, 1.0),
+    ]
 }
 
 /// Exact analytical 2D signed distance `d(nx, ny)` in normalized `[-1, +1]` units.
@@ -204,9 +223,10 @@ fn stamp_prim(img: &mut ImageF64, p: &Prim) {
             let cov = smooth_cov(prim_sdf(p, nx, ny), sharp);
             if cov > 1e-4 {
                 let a = p.alpha * cov;
+                let col = prim_color_at(p, nx, ny);
                 let idx = (y * w + x) * 3;
                 for k in 0..3 {
-                    img.data[idx + k] = img.data[idx + k] * (1.0 - a) + p.rgb[k] * a;
+                    img.data[idx + k] = img.data[idx + k] * (1.0 - a) + col[k] * a;
                 }
             }
         }
@@ -264,10 +284,11 @@ fn refine_joint_adam(prims: &mut [Prim], bg: [f64; 3], target: &ImageF64, steps:
                         let a = p.alpha * cov;
                         alphas[i] = a;
                         let prev = states[i];
+                        let col = prim_color_at(p, nx, ny);
                         states[i + 1] = [
-                            prev[0] * (1.0 - a) + p.rgb[0] * a,
-                            prev[1] * (1.0 - a) + p.rgb[1] * a,
-                            prev[2] * (1.0 - a) + p.rgb[2] * a,
+                            prev[0] * (1.0 - a) + col[0] * a,
+                            prev[1] * (1.0 - a) + col[1] * a,
+                            prev[2] * (1.0 - a) + col[2] * a,
                         ];
                     }
 
@@ -292,9 +313,10 @@ fn refine_joint_adam(prims: &mut [Prim], bg: [f64; 3], target: &ImageF64, steps:
                             g_local[i][8] += d_out[2] * a;
 
                             // dL/da
-                            let dl_da = d_out[0] * (p.rgb[0] - prev[0])
-                                + d_out[1] * (p.rgb[1] - prev[1])
-                                + d_out[2] * (p.rgb[2] - prev[2]);
+                            let col = prim_color_at(p, nx, ny);
+                            let dl_da = d_out[0] * (col[0] - prev[0])
+                                + d_out[1] * (col[1] - prev[1])
+                                + d_out[2] * (col[2] - prev[2]);
                             g_local[i][5] += dl_da * cov;
 
                             // Only evaluate geometric derivatives near the SDF boundary band (cov in 0.005..0.995)
@@ -395,6 +417,15 @@ pub fn fit_sdf_equations(
             "rectangle" => PrimKind::Rect,
             _ => PrimKind::Ellipse,
         };
+        let grad_rgb = if reg.shading_gradient_strength >= 0.08 {
+            [
+                (reg.rgb_light[0] - reg.rgb_dark[0]) * 0.55,
+                (reg.rgb_light[1] - reg.rgb_dark[1]) * 0.55,
+                (reg.rgb_light[2] - reg.rgb_dark[2]) * 0.55,
+            ]
+        } else {
+            [0.0; 3]
+        };
         let mut seed = Prim {
             kind,
             cx: reg.cx,
@@ -404,6 +435,8 @@ pub fn fit_sdf_equations(
             angle: reg.angle_deg.to_radians(),
             alpha: 0.96,
             rgb: reg.rgb,
+            grad_rgb,
+            light_ang: reg.light_dir_deg.to_radians(),
         };
         let (delta, opt_rgb) = eval_candidate(&seed, &target, &cur);
         if delta > 1e-4 {
@@ -462,6 +495,8 @@ pub fn fit_sdf_equations(
                     angle: rng.range(0.0, PI),
                     alpha: if ci % 2 == 0 { 0.95 } else { 0.75 },
                     rgb: [0.5; 3],
+                    grad_rgb: [0.0; 3],
+                    light_ang: 0.0,
                 }
             })
             .collect();

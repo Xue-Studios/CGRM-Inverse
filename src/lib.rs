@@ -2,6 +2,7 @@
 //! (2D FFT spectral decomposition, parametric SDF equation fitting, residual error heatmaps,
 //! and compact mathematical vision JSON for text-only LLMs).
 
+pub mod contour;
 pub mod fft2d;
 pub mod image_io;
 pub mod regions;

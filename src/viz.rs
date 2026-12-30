@@ -194,10 +194,33 @@ pub fn render_inverse_sheet_png(
         stroke_rect(&mut img, x as i32 - 1, y as i32 + 5, (x + cw) as i32, (y + 6 + ch) as i32, [45, 62, 86]);
     }
 
-    // Bottom row: Left = Pixel Error Heatmap (360x360), Right = Mathematical Telemetry + Palette + SDF Equations!
+    // Bottom row: Left = Residual Error Heatmap + Exact Fourier Epicycle Contours Overlay (cyan!)
     let by = 496usize;
-    draw_text(&mut img, 24, by as i32 - 18, "5. RESIDUAL ERROR HEATMAP (2.8X)", 2, [253, 164, 175]);
+    draw_text(&mut img, 24, by as i32 - 18, "5. ERROR HEATMAP + FOURIER CONTOURS", 2, [253, 164, 175]);
     blit_fit(&mut img, err_map, 24, by + 6, 360, 360);
+    // Overlay reconstructed 1D Fourier epicycle contours in crisp cyan-emerald!
+    for cont in &report.semantic.contours {
+        let pts = &cont.reconstructed_pts;
+        if pts.len() < 3 {
+            continue;
+        }
+        for i in 0..pts.len() {
+            let a = pts[i];
+            let b = pts[(i + 1) % pts.len()];
+            let x0 = 24.0 + (a.0 + 1.0) * 0.5 * 360.0;
+            let y0 = (by + 6) as f64 + (a.1 + 1.0) * 0.5 * 360.0;
+            let x1 = 24.0 + (b.0 + 1.0) * 0.5 * 360.0;
+            let y1 = (by + 6) as f64 + (b.1 + 1.0) * 0.5 * 360.0;
+            let steps = ((x1 - x0).hypot(y1 - y0).ceil() as i32).max(1);
+            for s in 0..=steps {
+                let t = s as f64 / steps as f64;
+                let px = (x0 + (x1 - x0) * t).round() as i32;
+                let py = (y0 + (y1 - y0) * t).round() as i32;
+                set_px(&mut img, px, py, [56, 224, 248]);
+                set_px(&mut img, px + 1, py, [56, 224, 248]);
+            }
+        }
+    }
     stroke_rect(&mut img, 23, by as i32 + 5, 384, (by + 366) as i32, [120, 42, 60]);
 
     // Right Telemetry & Mathematical Vision Card
@@ -270,7 +293,10 @@ pub fn render_inverse_sheet_png(
         );
         draw_text(&mut img, rx0 + 22, ry0 + 222 + i as i32 * 24, &line, 2, [203, 213, 225]);
     }
-    if let Some(rel) = report.semantic.relations.first() {
+    if let Some(occ) = report.semantic.occlusions.first() {
+        let cut = if occ.len() > 88 { &occ[..88] } else { occ.as_str() };
+        draw_text(&mut img, rx0 + 22, ry0 + 324, &format!("OCC: {cut}"), 2, [110, 231, 183]);
+    } else if let Some(rel) = report.semantic.relations.first() {
         let cut = if rel.len() > 88 { &rel[..88] } else { rel.as_str() };
         draw_text(&mut img, rx0 + 22, ry0 + 324, &format!("REL: {cut}"), 2, [110, 231, 183]);
     }

@@ -2,16 +2,36 @@
 
 > **Deterministic `float64` inverse-graphics engine: 2D Radix-2 FFT spectral decomposition, semantic PCA region/stroke extraction, differentiable Adam SDF equation fitting (`Image -> CGRM-Canvas Equations`), and mathematical vision JSON for text-only & multimodal LLMs.**
 
-`CGRM-Inverse` is a standalone, zero-eval, pure-Rust inverse-graphics coprocessor (`~640 KB` release binary, zero OpenCV/Python/GPU/font dependencies) built by **Xue Studios LLC**. Given **any real `.PNG` image**, it decomposes the raster pixels deterministically in **`20–95 ms`** on CPU into:
+`CGRM-Inverse` is a standalone, zero-eval, pure-Rust inverse-graphics coprocessor (`~719 KB` release binary, zero OpenCV/Python/GPU/font dependencies) built by **Xue Studios LLC**. Given **any real `.PNG` image**, it decomposes the raster pixels deterministically in **`20–115 ms`** on CPU into:
 
-1. **Semantic PCA Region & Stroke Topology Extractor (`src/regions.rs`):** Segments foreground objects via connected-region BFS, solves exact 2×2 PCA covariance eigenvalues/eigenvectors to classify `stroke_bar`, `ring`, `circle_disc`, `ellipse`, and `rectangle`, recovers exact stroke angles in degrees, and detects geometric relations (`PERPENDICULAR ~90°`, `COLLINEAR`, `CONCENTRIC`).
-2. **Joint Differentiable Adam SDF Equation Fitter (`src/sdf_fit.rs`):** Warm-starts directly from PCA semantic regions using `capsule`, `ring`, `ellipse`, and `rect` analytical SDFs, then jointly optimizes all primitives' `(cx, cy, rx, ry, angle, alpha, r, g, b)` via reverse-mode compositing gradients and Adam — outputting crisp equations + runnable **`CGRM-Canvas`** shader code.
-3. **Exact 2D Fourier Wave Decomposition (`src/fft2d.rs`):** Centered log-magnitude 2D frequency spectrum + top-$K$ trigonometric wave reconstruction (`45×–51×` compression retaining `94–97%` energy).
-4. **5-Panel `1600×900` Analysis Sheet (`.PNG`) + Mathematical Vision JSON:** Acts as **mathematical eyes** for text-only LLMs and **optical calipers** (`PSNR`, `SSIM`, exact `#HEX`, exact angles) for vision models (VLMs).
+1. **Perceptual CIELAB Region, Occlusion & 3D Lighting Extractor (`src/regions.rs`):** Segments foreground objects in CIELAB (`ΔE`), solves exact 2×2 PCA covariance to classify `stroke_bar`, `ring`, `circle_disc`, `ellipse`, `rectangle`, and `concave_arc`, fits per-region 3D directional lighting gradients (`light_dir_deg`, `shading_gradient_strength`), and mathematically proves **`PASSES IN FRONT OF` occlusions** on split collinear structures.
+2. **Exact 1D Complex Fourier Contour Epicycles (`src/contour.rs`):** Runs Moore-Neighbor 8-connected boundary tracing + 64-point complex DFT ($z(t) = \sum c_k e^{i 2\pi k t}$), reconstructing crisp concave silhouettes (`contour_rmse ~ 0.002–0.009`) and overlaying them on the analysis sheet.
+3. **Gradient-Capable Joint Differentiable Adam SDF Fitter (`src/sdf_fit.rs`):** Warm-starts directly from PCA semantic regions (including 3D shading gradients) and optimizes all primitives jointly via reverse-mode compositing gradients.
+4. **Exact 2D Fourier Wave Decomposition (`src/fft2d.rs`)** + **5-Panel `1600×900` Analysis Sheet (`.PNG`)**.
 
 ---
 
-## Visual Showcase — v0.2 (100% Pure-Rust Output)
+## Held-Out Unseen Evaluation (v0.3 — Never Seen During Tuning)
+
+### Unseen Occluded Beams + 3D Directionally Lit Sphere (`25.9 ms` · `8` Primitives · `SSIM 0.934`)
+- **Occlusion Proof:** Proved `R1 (#EB3857 vertical bar)` **PASSES IN FRONT OF** split `R2+R5 (#24C2F0 horizontal bar)`.
+- **3D Lighting Direction Proof:** Ground truth light vector `(-0.65, -0.65)` = **`225.0°`** → measured **`224.9°`** (`0.1°` error!), while flat bars measured exact `grad_strength = 0.0`.
+- **Fourier Contours:** `contour_rmse = 0.0023–0.0052` (cyan overlay in Panel 5).
+- **Text-Only Local 7B Blind Vision (`cgrm-unified-7b-v2`, zero vision encoder):** Correctly deduced the red bar passing in front of the split blue bar AND the golden 3D-lit sphere illuminated from `224.9°` (upper-left)!
+
+![Unseen Held-Out Occluded Beams and 3D Lit Sphere v0.3](docs/assets/unseen_occluded_optics.png)
+
+### Held-Out Benchmark Summary Across 3 Unseen Real & Synthetic Targets
+
+| Unseen Target Image | CPU Time | 2D FFT PSNR | SDF Recon (`Prims / SSIM`) | Fourier Contour RMSE | Verified Mathematical Discoveries |
+| :--- | :---: | :---: | :---: | :---: | :--- |
+| **Occluded Beams + 3D Sphere** | **`25.9 ms`** | `25.72 dB` | `8` prims · **`0.934`** | `0.0023–0.0052` | Exact `in_front_of` occlusion + `224.9°` light (`0.1°` err) |
+| **Physics Pendulum FBD (`1080p`)** | **`107.5 ms`** | `22.80 dB` | `44` prims · `0.623` | `0.0007–0.0033` | Recovered ceiling (`0°`), gravity arrow (`90°`), tilted FFT ray |
+| **3D Gyroscopic Cage Sheet** | **`115.4 ms`** | `26.20 dB` | `44` prims · `0.605` | `0.0028–0.0094` | Detected 4 nested viewport rings & inner bore contours |
+
+---
+
+## Built-In & Logo Showcase (100% Pure-Rust Output)
 
 ### Real Brand Logo (`500×500` PNG → Only `5` Analytical Equations in `19.7 ms`, `SSIM = 0.909`)
 Notice the razor-sharp Panel 4 replica from just 5 primitives (vs 60 noisy ellipses in v0.1), the glowing `45°/135°` 2D FFT cross, and the exact PCA semantic relations (`R1 #FEFEFD at 135° ⊥ R2/R3 #F39D0B at 45°`):
