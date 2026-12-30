@@ -4,6 +4,7 @@
 
 pub mod fft2d;
 pub mod image_io;
+pub mod regions;
 pub mod sdf_fit;
 pub mod viz;
 
@@ -14,6 +15,7 @@ use sha2::{Digest, Sha256};
 
 use crate::fft2d::{analyze_fft2d, Fft2DSummary};
 use crate::image_io::{extract_palette, measure_symmetry, ImageF64};
+use crate::regions::{extract_semantic_regions, SemanticVisionSummary};
 use crate::sdf_fit::{fit_sdf_equations, SdfFitResult};
 pub use crate::viz::render_inverse_sheet_png;
 
@@ -24,6 +26,7 @@ pub struct InverseReport {
     pub symmetry_h: f64,
     pub symmetry_v: f64,
     pub palette: Vec<(String, f64)>,
+    pub semantic: SemanticVisionSummary,
     pub fft2d: Fft2DSummary,
     pub sdf_fit: SdfFitResult,
     pub total_ms: f64,
@@ -48,9 +51,10 @@ pub fn analyze_image(
     let sq_ref = target.resize(256, 256);
     let palette = extract_palette(&sq_ref, 5);
     let (symmetry_h, symmetry_v) = measure_symmetry(&sq_ref);
+    let semantic = extract_semantic_regions(&sq_ref);
 
     let fft_out = analyze_fft2d(&sq_ref, 128, fft_keep_k);
-    let sdf_out = fit_sdf_equations(&sq_ref, sdf_primitives, 256);
+    let sdf_out = fit_sdf_equations(&sq_ref, &semantic, sdf_primitives, 256);
     let total_ms = (t0.elapsed().as_secs_f64() * 1000.0 * 100.0).round() / 100.0;
 
     let mut report = InverseReport {
@@ -59,6 +63,7 @@ pub fn analyze_image(
         symmetry_h,
         symmetry_v,
         palette,
+        semantic,
         fft2d: fft_out.summary,
         sdf_fit: sdf_out.result,
         total_ms,

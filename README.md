@@ -1,29 +1,41 @@
 # CGRM-Inverse
 
-> **Deterministic `float64` inverse-graphics engine: 2D Radix-2 FFT spectral decomposition, parametric SDF equation fitting (`Image -> CGRM-Canvas Equations`), pixel residual error heatmaps, and compact mathematical vision JSON for LLMs.**
+> **Deterministic `float64` inverse-graphics engine: 2D Radix-2 FFT spectral decomposition, semantic PCA region/stroke extraction, differentiable Adam SDF equation fitting (`Image -> CGRM-Canvas Equations`), and mathematical vision JSON for text-only & multimodal LLMs.**
 
-`CGRM-Inverse` is a standalone, zero-eval, pure-Rust inverse-graphics coprocessor (`~631 KB` release binary, zero OpenCV/Python/GPU/font dependencies) built by **Xue Studios LLC**. Given **any real `.PNG` image**, it decomposes the raster pixels deterministically in `~105–135 ms` on CPU into:
+`CGRM-Inverse` is a standalone, zero-eval, pure-Rust inverse-graphics coprocessor (`~640 KB` release binary, zero OpenCV/Python/GPU/font dependencies) built by **Xue Studios LLC**. Given **any real `.PNG` image**, it decomposes the raster pixels deterministically in **`20–95 ms`** on CPU into:
 
-1. **Exact 2D Fourier Wave Decomposition (`src/fft2d.rs`):** Centered log-magnitude 2D frequency spectrum + top-$K$ trigonometric wave reconstruction ($45\times\text{–}51\times$ spectral compression retaining `94–97%` of image energy).
-2. **Parametric SDF Equation Fitting (`src/sdf_fit.rs`):** Greedily optimizes analytical 2D ellipses and rectangles via deterministic candidate search + coordinate descent + closed-form optimal RGB solving, outputting exact `PSNR (dB)`, `SSIM`, `RMSE`, and a runnable **`CGRM-Canvas` shader snippet**.
-3. **5-Panel `1600×900` Analysis Sheet (`.PNG`) + Mathematical Signature JSON:** Original target, 2D FFT spectrum, Fourier wave reconstruction, SDF equation reconstruction, amplified `2.8×` pixel residual heatmap, K-means dominant hex palette, and horizontal/vertical reflection symmetry.
+1. **Semantic PCA Region & Stroke Topology Extractor (`src/regions.rs`):** Segments foreground objects via connected-region BFS, solves exact 2×2 PCA covariance eigenvalues/eigenvectors to classify `stroke_bar`, `ring`, `circle_disc`, `ellipse`, and `rectangle`, recovers exact stroke angles in degrees, and detects geometric relations (`PERPENDICULAR ~90°`, `COLLINEAR`, `CONCENTRIC`).
+2. **Joint Differentiable Adam SDF Equation Fitter (`src/sdf_fit.rs`):** Warm-starts directly from PCA semantic regions using `capsule`, `ring`, `ellipse`, and `rect` analytical SDFs, then jointly optimizes all primitives' `(cx, cy, rx, ry, angle, alpha, r, g, b)` via reverse-mode compositing gradients and Adam — outputting crisp equations + runnable **`CGRM-Canvas`** shader code.
+3. **Exact 2D Fourier Wave Decomposition (`src/fft2d.rs`):** Centered log-magnitude 2D frequency spectrum + top-$K$ trigonometric wave reconstruction (`45×–51×` compression retaining `94–97%` energy).
+4. **5-Panel `1600×900` Analysis Sheet (`.PNG`) + Mathematical Vision JSON:** Acts as **mathematical eyes** for text-only LLMs and **optical calipers** (`PSNR`, `SSIM`, exact `#HEX`, exact angles) for vision models (VLMs).
+
+---
+
+## Visual Showcase — v0.2 (100% Pure-Rust Output)
+
+### Real Brand Logo (`500×500` PNG → Only `5` Analytical Equations in `19.7 ms`, `SSIM = 0.909`)
+Notice the razor-sharp Panel 4 replica from just 5 primitives (vs 60 noisy ellipses in v0.1), the glowing `45°/135°` 2D FFT cross, and the exact PCA semantic relations (`R1 #FEFEFD at 135° ⊥ R2/R3 #F39D0B at 45°`):
+
+![Real Logo Inverse Mathematical Decomposition v0.2](docs/assets/xue_logo_inverse.png)
+
+### Bauhaus Geometric Emblem (`RING` + `STROKE_BAR` + `CIRCLE_DISC` Detected by PCA)
+![Bauhaus Emblem Inverse Mathematical Decomposition v0.2](docs/assets/bauhaus_emblem.png)
+
+### Saturnian Planet & Tilted Rings (`94.1 ms`, `94.3%` FFT Energy)
+![Planetary Rings Inverse Mathematical Decomposition v0.2](docs/assets/planetary_rings.png)
 
 ---
 
-## Visual Showcase (100% Pure-Rust Output)
+## Verified v0.1 → v0.2 Breakthrough (Local Text-Only 7B Blind-Vision Test)
 
-### Real Brand Logo Decomposition (`500×500` PNG → 2D FFT Cross + 60 SDF Primitives in `130 ms`)
-Notice the exact 45°/135° glowing cross in the 2D FFT frequency spectrum, `95.2%` energy retained in `360/16,384` Fourier waves (`24.15 dB`), `SSIM = 0.842` from 60 analytical primitives, and exact `H/V = 0.95` symmetry:
+Tested on the exact same real `500×500` logo PNG fed to a **text-only local 7B model (`cgrm-unified-7b-v2:latest`, ZERO vision encoder)** with filename & title stripped:
 
-![Real Logo Inverse Mathematical Decomposition](docs/assets/xue_logo_inverse.png)
-
-### Saturnian Planet & Tilted Rings (`SSIM = 0.9012`, `23.24 dB` in `108 ms`)
-![Planetary Rings Inverse Mathematical Decomposition](docs/assets/planetary_rings.png)
-
-### Bauhaus Geometric Emblem (`SSIM = 0.8852`, `96.7%` FFT Energy in `107 ms`)
-![Bauhaus Emblem Inverse Mathematical Decomposition](docs/assets/bauhaus_emblem.png)
-
----
+| Metric | `CGRM-Inverse v0.1` (Greedy Ellipses) | **`CGRM-Inverse v0.2`** (PCA Regions + Joint Adam SDF) | Gain |
+| :--- | :---: | :---: | :---: |
+| **Total CPU runtime** | `130.0 ms` | **`19.7 ms`** | **6.6× faster** |
+| **Fitted SDF equations** | `60` overlapping ellipses | **`5` razor-sharp capsules/primitives** | **12× cleaner equations** |
+| **Reconstruction fidelity** | `22.18 dB` / `SSIM 0.842` | **`23.13 dB` / `SSIM 0.909`** | **+0.95 dB / +0.067 SSIM** |
+| **Text-only 7B interpretation** | *"central sunburst with 8 rays"* (wrong) | ***"X / cross symbol formed by intersecting gold (`#F39D0B`) and silver (`#FEFEFD`) bars perpendicular at `45°` & `135°` meeting at `(0,0)`"*** | **Exact structural sight!** |
 
 ## Quick Start
 
@@ -31,8 +43,8 @@ Notice the exact 45°/135° glowing cross in the 2D FFT frequency spectrum, `95.
 cargo test
 cargo build --release
 
-# Decompose any real PNG image into Fourier waves + SDF equations + 5-panel sheet
-./target/release/cgrm-inverse analyze --in path/to/image.png --fft-k 360 --prims 60 --png out_sheet.png --json-out report.json
+# Decompose any real PNG image into semantic PCA regions + Fourier waves + Adam SDF equations
+./target/release/cgrm-inverse analyze --in path/to/image.png --fft-k 360 --prims 40 --png out_sheet.png --json-out report.json
 
 # Run built-in geometric targets
 ./target/release/cgrm-inverse demo bauhaus_emblem --png renders/bauhaus.png

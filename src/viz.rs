@@ -253,23 +253,26 @@ pub fn render_inverse_sheet_png(
         sx += sw + 10;
     }
 
-    // Top Fitted Mathematical Equations Preview
-    draw_text(&mut img, rx0 + 22, ry0 + 196, "TOP EXTRACTED SDF PRIMITIVES (NORMALIZED [-1, +1]):", 2, [251, 191, 36]);
-    for (i, p) in report.sdf_fit.primitives.iter().take(5).enumerate() {
-        let kind = format!("{:?}", p.kind).to_ascii_uppercase();
+    // Top Extracted Semantic PCA Regions & Relations Preview
+    draw_text(&mut img, rx0 + 22, ry0 + 194, "SEMANTIC PCA REGIONS & GEOMETRY (CAPSULE/RING/STROKE):", 2, [251, 191, 36]);
+    for (i, r) in report.semantic.regions.iter().take(4).enumerate() {
         let line = format!(
-            "P{}: {:7} CENTER ({:+.2},{:+.2}) RAD ({:.2},{:.2}) ANG {:5.1} ALPHA {:.2} {}",
-            i + 1,
-            kind,
-            p.cx,
-            p.cy,
-            p.rx,
-            p.ry,
-            p.angle_deg,
-            p.alpha,
-            p.color
+            "R{}: {:11} CTR ({:+.2},{:+.2}) R({:.2},{:.2}) ANG {:5.1} AR {:.1} {}",
+            r.id,
+            r.shape_class.to_ascii_uppercase(),
+            r.cx,
+            r.cy,
+            r.major_radius,
+            r.minor_radius,
+            r.angle_deg,
+            r.aspect_ratio,
+            r.color
         );
-        draw_text(&mut img, rx0 + 22, ry0 + 224 + i as i32 * 24, &line, 2, [203, 213, 225]);
+        draw_text(&mut img, rx0 + 22, ry0 + 222 + i as i32 * 24, &line, 2, [203, 213, 225]);
+    }
+    if let Some(rel) = report.semantic.relations.first() {
+        let cut = if rel.len() > 88 { &rel[..88] } else { rel.as_str() };
+        draw_text(&mut img, rx0 + 22, ry0 + 324, &format!("REL: {cut}"), 2, [110, 231, 183]);
     }
 
     let mut out = Vec::new();
