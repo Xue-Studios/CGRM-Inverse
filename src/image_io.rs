@@ -1,8 +1,7 @@
 //! Deterministic float64 RGB image container, PNG decoder, bilinear resampler,
 //! exact PSNR / SSIM / RMSE fidelity metrics, symmetry & palette extraction.
 
-use std::fs::File;
-use std::io::BufReader;
+use std::io::Cursor;
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
@@ -13,6 +12,8 @@ pub struct ImageF64 {
     pub height: usize,
     /// Interleaved RGB in `[0.0, 1.0]` (`width * height * 3`)
     pub data: Vec<f64>,
+    /// What was put behind a transparent picture. `None` when it was opaque.
+    pub backdrop: Option<[f64; 3]>,
 }
 
 impl ImageF64 {
@@ -23,7 +24,7 @@ impl ImageF64 {
             data[i * 3 + 1] = fill[1];
             data[i * 3 + 2] = fill[2];
         }
-        Self { width, height, data }
+        Self { width, height, data, backdrop: None }
     }
 
     #[inline]
@@ -45,33 +46,48 @@ impl ImageF64 {
         0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2]
     }
 
-    /// Deterministic bilinear resample to `(dst_w, dst_h)`.
+    /// Resample to `(dst_w, dst_h)`. When it shrinks, each pixel is the average of all it
+    /// covers, so a thin line fades instead of falling between two samples.
     pub fn resize(&self, dst_w: usize, dst_h: usize) -> Self {
+        let cols = spans(self.width, dst_w);
+        let rows = spans(self.height, dst_h);
+        let mut mid = Self::new(dst_w, self.height, [0.0; 3]);
+        for y in 0..self.height {
+            for (dx, span) in cols.iter().enumerate() {
+                mid.set(dx, y, weighted(span, |x| self.get(x, y)));
+            }
+        }
         let mut out = Self::new(dst_w, dst_h, [0.0; 3]);
-        for dy in 0..dst_h {
-            let fy = ((dy as f64 + 0.5) * self.height as f64 / dst_h as f64 - 0.5)
-                .clamp(0.0, (self.height - 1) as f64);
-            let y0 = fy.floor() as usize;
-            let y1 = (y0 + 1).min(self.height - 1);
-            let ty = fy - y0 as f64;
+        for (dy, span) in rows.iter().enumerate() {
             for dx in 0..dst_w {
-                let fx = ((dx as f64 + 0.5) * self.width as f64 / dst_w as f64 - 0.5)
-                    .clamp(0.0, (self.width - 1) as f64);
-                let x0 = fx.floor() as usize;
-                let x1 = (x0 + 1).min(self.width - 1);
-                let tx = fx - x0 as f64;
+                out.set(dx, dy, weighted(span, |y| mid.get(dx, y)));
+            }
+        }
+        out
+    }
 
-                let c00 = self.get(x0, y0);
-                let c10 = self.get(x1, y0);
-                let c01 = self.get(x0, y1);
-                let c11 = self.get(x1, y1);
-                let mut rgb = [0.0; 3];
-                for k in 0..3 {
-                    let top = c00[k] * (1.0 - tx) + c10[k] * tx;
-                    let bot = c01[k] * (1.0 - tx) + c11[k] * tx;
-                    rgb[k] = top * (1.0 - ty) + bot * ty;
-                }
-                out.set(dx, dy, rgb);
+    /// The picture inside a square of side `size`, with its proportions kept and `fill`
+    /// around it, and the place it takes: `[x, y, width, height]`.
+    pub fn in_square(&self, size: usize, fill: [f64; 3]) -> (Self, [usize; 4]) {
+        let longest = self.width.max(self.height) as f64;
+        let side = |n: usize| ((n as f64 / longest * size as f64).round() as usize).clamp(1, size);
+        let (w, h) = (side(self.width), side(self.height));
+        let (x0, y0) = ((size - w) / 2, (size - h) / 2);
+        let small = self.resize(w, h);
+        let mut out = Self::new(size, size, fill);
+        for y in 0..h {
+            for x in 0..w {
+                out.set(x0 + x, y0 + y, small.get(x, y));
+            }
+        }
+        (out, [x0, y0, w, h])
+    }
+
+    pub fn crop(&self, [x0, y0, w, h]: [usize; 4]) -> Self {
+        let mut out = Self::new(w, h, [0.0; 3]);
+        for y in 0..h {
+            for x in 0..w {
+                out.set(x, y, self.get(x0 + x, y0 + y));
             }
         }
         out
@@ -89,56 +105,96 @@ impl ImageF64 {
     }
 }
 
+/// For each new pixel, the old ones it takes and how much of each (they add up to 1).
+fn spans(src: usize, dst: usize) -> Vec<Vec<(usize, f64)>> {
+    let ratio = src as f64 / dst as f64;
+    (0..dst)
+        .map(|i| {
+            if ratio <= 1.0 {
+                let f = ((i as f64 + 0.5) * ratio - 0.5).clamp(0.0, (src - 1) as f64);
+                let a = f.floor() as usize;
+                let t = f - a as f64;
+                return vec![(a, 1.0 - t), ((a + 1).min(src - 1), t)];
+            }
+            let (from, to) = (i as f64 * ratio, (i + 1) as f64 * ratio);
+            (from.floor() as usize..(to.ceil() as usize).min(src))
+                .map(|k| (k, (to.min(k as f64 + 1.0) - from.max(k as f64)).max(0.0) / ratio))
+                .collect()
+        })
+        .collect()
+}
+
+fn weighted(span: &[(usize, f64)], px: impl Fn(usize) -> [f64; 3]) -> [f64; 3] {
+    let mut s = [0.0; 3];
+    for &(k, w) in span {
+        let c = px(k);
+        for i in 0..3 {
+            s[i] += c[i] * w;
+        }
+    }
+    s
+}
+
+/// Largest picture accepted, in pixels. A small file can unpack into many gigabytes.
+pub const MAX_PIXELS: usize = 40_000_000;
+
 pub fn load_png_f64(path: &Path) -> Result<ImageF64, String> {
-    let file = File::open(path).map_err(|e| format!("Failed opening '{}': {e}", path.display()))?;
-    let mut decoder = png::Decoder::new(BufReader::new(file));
+    let bytes = std::fs::read(path).map_err(|e| format!("Failed opening '{}': {e}", path.display()))?;
+    load_png_bytes(&bytes)
+}
+
+/// Decode a PNG that is already in memory.
+pub fn load_png_bytes(bytes: &[u8]) -> Result<ImageF64, String> {
+    let mut decoder = png::Decoder::new(Cursor::new(bytes));
     decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
     let mut reader = decoder.read_info().map_err(|e| format!("PNG decode info error: {e}"))?;
+    let (w, h) = (reader.info().width as usize, reader.info().height as usize);
+    if w.saturating_mul(h) > MAX_PIXELS {
+        return Err(format!("The picture has {w}x{h} pixels and the limit is {} million. Make it smaller first.", MAX_PIXELS / 1_000_000));
+    }
     let mut buf = vec![0u8; reader.output_buffer_size()];
     let info = reader.next_frame(&mut buf).map_err(|e| format!("PNG frame error: {e}"))?;
-    let w = info.width as usize;
-    let h = info.height as usize;
     let raw = &buf[..info.buffer_size()];
-    let mut img = ImageF64::new(w, h, [0.0; 3]);
-
-    match info.color_type {
-        png::ColorType::Rgb => {
-            for i in 0..(w * h) {
-                img.data[i * 3] = raw[i * 3] as f64 / 255.0;
-                img.data[i * 3 + 1] = raw[i * 3 + 1] as f64 / 255.0;
-                img.data[i * 3 + 2] = raw[i * 3 + 2] as f64 / 255.0;
-            }
-        }
-        png::ColorType::Rgba => {
-            // Composite over dark obsidian studio background (#0B0F14)
-            let bg = [11.0 / 255.0, 15.0 / 255.0, 20.0 / 255.0];
-            for i in 0..(w * h) {
-                let a = raw[i * 4 + 3] as f64 / 255.0;
-                for k in 0..3 {
-                    let fg = raw[i * 4 + k] as f64 / 255.0;
-                    img.data[i * 3 + k] = fg * a + bg[k] * (1.0 - a);
-                }
-            }
-        }
-        png::ColorType::Grayscale => {
-            for i in 0..(w * h) {
-                let v = raw[i] as f64 / 255.0;
-                img.data[i * 3] = v;
-                img.data[i * 3 + 1] = v;
-                img.data[i * 3 + 2] = v;
-            }
-        }
-        png::ColorType::GrayscaleAlpha => {
-            for i in 0..(w * h) {
-                let v = raw[i * 2] as f64 / 255.0;
-                let a = raw[i * 2 + 1] as f64 / 255.0;
-                let c = v * a;
-                img.data[i * 3] = c;
-                img.data[i * 3 + 1] = c;
-                img.data[i * 3 + 2] = c;
-            }
-        }
+    let (channels, gray) = match info.color_type {
+        png::ColorType::Rgb => (3, false),
+        png::ColorType::Rgba => (4, false),
+        png::ColorType::Grayscale => (1, true),
+        png::ColorType::GrayscaleAlpha => (2, true),
         other => return Err(format!("Unsupported PNG color type: {other:?}")),
+    };
+    let color = |i: usize| -> [f64; 3] {
+        let px = &raw[i * channels..];
+        let at = |k: usize| px[if gray { 0 } else { k }] as f64 / 255.0;
+        [at(0), at(1), at(2)]
+    };
+    let has_alpha = channels == 2 || channels == 4;
+    let alpha = |i: usize| if has_alpha { raw[i * channels + channels - 1] as f64 / 255.0 } else { 1.0 };
+
+    let mut img = ImageF64::new(w, h, [0.0; 3]);
+    // Behind a transparent picture goes the ground, dark or white, that shows it best: a
+    // black drawing on a dark ground cannot be seen.
+    let (mut seen, mut on_dark, mut on_white) = (0.0, 0.0, 0.0);
+    let dark = [11.0 / 255.0, 15.0 / 255.0, 20.0 / 255.0];
+    for i in 0..w * h {
+        let a = alpha(i);
+        if a < 1.0 {
+            img.backdrop = Some(dark);
+        }
+        let c = color(i);
+        let light = 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2];
+        seen += a;
+        on_dark += a * (light - 0.057).abs();
+        on_white += a * (1.0 - light);
+    }
+    if img.backdrop.is_some() && seen > 0.0 && on_white > on_dark {
+        img.backdrop = Some([1.0; 3]);
+    }
+    let bg = img.backdrop.unwrap_or([0.0; 3]);
+    for i in 0..w * h {
+        let (a, c) = (alpha(i), color(i));
+        for k in 0..3 {
+            img.data[i * 3 + k] = c[k] * a + bg[k] * (1.0 - a);
+        }
     }
     Ok(img)
 }
@@ -167,7 +223,7 @@ pub fn compute_metrics(target: &ImageF64, recon: &ImageF64) -> FidelityMetrics {
     // 8×8 block SSIM on luminance (Wang et al. 2004 constants C1=0.01^2, C2=0.03^2)
     let c1 = 0.0001_f64;
     let c2 = 0.0009_f64;
-    let blk = 8usize;
+    let blk = 8usize.min(target.width).min(target.height).max(1);
     let mut ssim_sum = 0.0;
     let mut blocks = 0usize;
     let mut y = 0;
@@ -225,12 +281,13 @@ pub fn rgb_to_hex(rgb: [f64; 3]) -> String {
 pub fn extract_palette(img: &ImageF64, k: usize) -> Vec<(String, f64)> {
     let k = k.clamp(2, 8);
     let n = img.width * img.height;
-    let step = (n / 1024).max(1);
+    // An even grid of samples: one step along the whole picture fell on a few columns.
+    let step = ((n as f64 / 4096.0).sqrt().ceil() as usize).max(1);
     let mut samples: Vec<[f64; 3]> = Vec::new();
-    let mut idx = 0;
-    while idx < n {
-        samples.push([img.data[idx * 3], img.data[idx * 3 + 1], img.data[idx * 3 + 2]]);
-        idx += step;
+    for y in (step / 2..img.height).step_by(step) {
+        for x in (step / 2..img.width).step_by(step) {
+            samples.push(img.get(x, y));
+        }
     }
     if samples.is_empty() {
         return Vec::new();
@@ -292,24 +349,21 @@ pub fn extract_palette(img: &ImageF64, k: usize) -> Vec<(String, f64)> {
     out
 }
 
-/// Measure horizontal & vertical reflection symmetry (`0.0 .. 1.0`).
-pub fn measure_symmetry(img: &ImageF64) -> (f64, f64) {
-    let w = img.width;
-    let h = img.height;
-    let (mut err_h, mut err_v) = (0.0, 0.0);
-    let n = (w * h * 3) as f64;
+/// How much of the drawing falls on itself when the picture is flipped left to right and
+/// top to bottom: 1 is a perfect match, 0 none. What equals the background does not count,
+/// or any small drawing on a plain ground would look almost symmetric.
+pub fn measure_symmetry(img: &ImageF64, bg: [f64; 3]) -> (f64, f64) {
+    let (w, h) = (img.width, img.height);
+    let apart = |a: [f64; 3], b: [f64; 3]| (0..3).map(|k| (a[k] - b[k]).abs()).sum::<f64>();
+    let (mut miss_h, mut miss_v, mut ink) = (0.0, 0.0, 0.0);
     for y in 0..h {
         for x in 0..w {
             let a = img.get(x, y);
-            let bh = img.get(w - 1 - x, y);
-            let bv = img.get(x, h - 1 - y);
-            for k in 0..3 {
-                err_h += (a[k] - bh[k]).abs();
-                err_v += (a[k] - bv[k]).abs();
-            }
+            miss_h += apart(a, img.get(w - 1 - x, y));
+            miss_v += apart(a, img.get(x, h - 1 - y));
+            ink += apart(a, bg);
         }
     }
-    let sh = ((1.0 - err_h / n).clamp(0.0, 1.0) * 1000.0).round() / 1000.0;
-    let sv = ((1.0 - err_v / n).clamp(0.0, 1.0) * 1000.0).round() / 1000.0;
-    (sh, sv)
+    let score = |miss: f64| if ink > 1e-9 { ((1.0 - miss / (2.0 * ink)).clamp(0.0, 1.0) * 1000.0).round() / 1000.0 } else { 1.0 };
+    (score(miss_h), score(miss_v))
 }

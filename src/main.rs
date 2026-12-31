@@ -8,13 +8,21 @@ use cgrm_inverse::{analyze_image, demo_image, list_demos};
 
 fn usage() {
     eprintln!(
-        "cgrm-inverse v0.1.0 — Deterministic Image -> Fourier Waves & SDF Equations Engine\n\
+        "cgrm-inverse v{} — Deterministic Image -> Fourier Waves & SDF Equations Engine\n\
          \n\
          USAGE:\n\
            cgrm-inverse analyze --in image.png [--title \"Name\"] [--fft-k 320] [--prims 48] [--png sheet.png] [--json-out report.json]\n\
            cgrm-inverse demo <name> [--fft-k 320] [--prims 48] [--png sheet.png] [--json-out report.json]\n\
-           cgrm-inverse list-demos\n"
+           cgrm-inverse list-demos\n",
+        env!("CARGO_PKG_VERSION")
     );
+}
+
+fn number(flag: &str, text: &str) -> usize {
+    text.parse().unwrap_or_else(|_| {
+        eprintln!("Error: {flag} takes a whole number, not '{text}'.");
+        std::process::exit(1)
+    })
 }
 
 fn write_with_dirs(path: &PathBuf, bytes: &[u8]) -> Result<(), String> {
@@ -62,8 +70,8 @@ fn main() {
                 match args[i].as_str() {
                     "--in" if i + 1 < args.len() => { in_path = Some(PathBuf::from(&args[i + 1])); i += 2; }
                     "--title" if i + 1 < args.len() => { title_override = Some(args[i + 1].clone()); i += 2; }
-                    "--fft-k" if i + 1 < args.len() => { fft_k = args[i + 1].parse().unwrap_or(320); i += 2; }
-                    "--prims" if i + 1 < args.len() => { prims = args[i + 1].parse().unwrap_or(48); i += 2; }
+                    "--fft-k" if i + 1 < args.len() => { fft_k = number(&args[i], &args[i + 1]); i += 2; }
+                    "--prims" if i + 1 < args.len() => { prims = number(&args[i], &args[i + 1]); i += 2; }
                     "--png" if i + 1 < args.len() => { png_out = Some(PathBuf::from(&args[i + 1])); i += 2; }
                     "--json-out" if i + 1 < args.len() => { json_out = Some(PathBuf::from(&args[i + 1])); i += 2; }
                     other => { eprintln!("Unknown flag: {other}"); std::process::exit(1); }
