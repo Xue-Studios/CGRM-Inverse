@@ -15,15 +15,19 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::fft2d::{analyze_fft2d, Fft2DSummary};
-use crate::image_io::{extract_palette, measure_symmetry, ImageF64};
-use crate::regions::{extract_semantic_regions, SemanticVisionSummary};
-use crate::sdf_fit::{fit_sdf_equations, SdfFitResult};
+use crate::image_io::{compute_metrics, extract_palette, measure_symmetry, rgb_to_hex, ImageF64};
+use crate::regions::{border_background_rgb, extract_regions, SemanticVisionSummary};
+use crate::sdf_fit::{fit_in_square, SdfFitResult};
 pub use crate::viz::render_inverse_sheet_png;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct InverseReport {
     pub title: String,
     pub source_dims: [usize; 2],
+    /// How to read every position, radius and angle of the report.
+    pub units: String,
+    /// What the reader must know before using the numbers. Empty when nothing is wrong.
+    pub warnings: Vec<String>,
     pub symmetry_h: f64,
     pub symmetry_v: f64,
     pub palette: Vec<(String, f64)>,
@@ -49,18 +53,61 @@ pub fn analyze_image(
     render_sheet: bool,
 ) -> Result<InverseAnalysis, String> {
     let t0 = Instant::now();
-    let sq_ref = target.resize(256, 256);
-    let palette = extract_palette(&sq_ref, 5);
-    let (symmetry_h, symmetry_v) = measure_symmetry(&sq_ref);
-    let semantic = extract_semantic_regions(&sq_ref);
+    if target.width == 0 || target.height == 0 {
+        return Err("The picture has no pixels.".into());
+    }
+    if !(16..=16_384).contains(&fft_keep_k) {
+        return Err(format!("fft-k is {fft_keep_k}. It must be between 16 and 16384."));
+    }
+    if !(1..=72).contains(&sdf_primitives) {
+        return Err(format!("prims is {sdf_primitives}. It must be between 1 and 72."));
+    }
+    // The picture keeps its proportions inside a square of its background color.
+    // Stretching it to fill the square turned circles into ellipses and moved every angle.
+    const SIDE: usize = 256;
+    let (first, place) = target.in_square(SIDE, [0.0; 3]);
+    let ground = border_background_rgb(&first.crop(place));
+    let (sq_ref, place) = target.in_square(SIDE, ground);
+    let content = sq_ref.crop(place);
+    let share = (place[2] * place[3]) as f64 / (SIDE * SIDE) as f64;
+    let unit = SIDE as f64 / place[3] as f64;
+    let palette = extract_palette(&content, 5);
+    let (symmetry_h, symmetry_v) = measure_symmetry(&content, ground);
+    let semantic = extract_regions(&sq_ref, unit, share);
 
-    let fft_out = analyze_fft2d(&sq_ref, 128, fft_keep_k);
-    let sdf_out = fit_sdf_equations(&sq_ref, &semantic, sdf_primitives, 256);
+    let mut fft_out = analyze_fft2d(&sq_ref, SIDE / 2, fft_keep_k);
+    let mut sdf_out = fit_in_square(&sq_ref, &semantic, sdf_primitives, SIDE, unit);
+    // The fidelity counts the picture alone, without the ground around it.
+    let half = [place[0] / 2, place[1] / 2, (place[2] / 2).max(1), (place[3] / 2).max(1)];
+    fft_out.summary.metrics = compute_metrics(&sq_ref.resize(SIDE / 2, SIDE / 2).crop(half), &fft_out.recon_image.crop(half));
+    sdf_out.result.metrics = compute_metrics(&content, &sdf_out.recon_image.crop(place));
+
+    let mut warnings = Vec::new();
+    if let Some(b) = target.backdrop {
+        warnings.push(format!("The picture is transparent. It was read over {}, the ground that shows it best.", rgb_to_hex(b)));
+    }
+    if semantic.background_share < 0.6 {
+        warnings.push(format!("There is no clear background: its color covers {:.0}% of the border. The regions are less reliable.", semantic.background_share * 100.0));
+    }
+    if semantic.regions.is_empty() && sdf_out.result.metrics.rmse.max(palette.iter().skip(1).map(|p| p.1).sum::<f64>() / 100.0) > 0.002 {
+        warnings.push("No region was found, but the picture is not plain: its details are too thin or too faint for the 128 x 128 grid.".into());
+    }
+    if semantic.regions_left_out > 0 {
+        warnings.push(format!("{} smaller regions are not in the list.", semantic.regions_left_out));
+    }
+    if sdf_out.result.metrics.ssim < 0.8 {
+        warnings.push(format!("The equations are a rough copy (SSIM {:.2}): do not describe the picture from them alone.", sdf_out.result.metrics.ssim));
+    }
+    if sdf_out.result.snippet_primitives < sdf_out.result.primitives.len() {
+        warnings.push(format!("The program for CGRM-Canvas draws only the first {} of {} shapes.", sdf_out.result.snippet_primitives, sdf_out.result.primitives.len()));
+    }
     let total_ms = (t0.elapsed().as_secs_f64() * 1000.0 * 100.0).round() / 100.0;
 
     let mut report = InverseReport {
         title: title.into(),
         source_dims: [target.width, target.height],
+        units: "Positions and radii: the center is (0,0) and 1 is half the height; x grows to the right and y down, as in CGRM-Canvas. Angles in degrees, clockwise from the right.".into(),
+        warnings,
         symmetry_h,
         symmetry_v,
         palette,

@@ -29,6 +29,9 @@ pub struct FittedPrimitive {
     pub rx: f64,
     pub ry: f64,
     pub angle_deg: f64,
+    /// Only for a ring: half the width of its band. `rx` and `ry` go to the middle of it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub band: Option<f64>,
     pub alpha: f64,
     pub color: String,
     #[serde(skip)]
@@ -42,6 +45,8 @@ pub struct SdfFitResult {
     pub adam_steps: usize,
     pub metrics: FidelityMetrics,
     pub primitives: Vec<FittedPrimitive>,
+    /// How many of the primitives fit in the program for CGRM-Canvas, counting from the first.
+    pub snippet_primitives: usize,
     pub cgrm_canvas_snippet: String,
 }
 
@@ -89,7 +94,11 @@ struct Prim {
     /// Optional 3D lighting gradient color delta along `light_ang` (zero for flat shapes)
     grad_rgb: [f64; 3],
     light_ang: f64,
+    /// Half the band of a ring, as a part of its mean radius
+    band: f64,
 }
+
+const RING_BAND: f64 = 0.16;
 
 #[inline]
 fn prim_color_at(p: &Prim, x: f64, y: f64) -> [f64; 3] {
@@ -132,7 +141,7 @@ fn prim_sdf(p: &Prim, x: f64, y: f64) -> f64 {
             let v = ly / ry;
             let r_mean = 0.5 * (rx + ry);
             let d_ell = (u.hypot(v) - 1.0) * r_mean;
-            d_ell.abs() - (r_mean * 0.16).max(0.025)
+            d_ell.abs() - (r_mean * p.band).max(0.012)
         }
         PrimKind::Ellipse => {
             let u = lx / rx;
@@ -399,7 +408,19 @@ pub fn fit_sdf_equations(
     num_primitives: usize,
     render_res: usize,
 ) -> SdfFitOutput {
-    let n_prims = num_primitives.clamp(4, 72);
+    fit_in_square(target_hi, semantic, num_primitives, render_res, 1.0)
+}
+
+/// The same for a picture set in a square: `unit` turns the coordinates of the square
+/// into those of the picture.
+pub(crate) fn fit_in_square(
+    target_hi: &ImageF64,
+    semantic: &SemanticVisionSummary,
+    num_primitives: usize,
+    render_res: usize,
+    unit: f64,
+) -> SdfFitOutput {
+    let n_prims = num_primitives.max(1);
     let work_res = 80usize;
     let target = target_hi.resize(work_res, work_res);
     let bg = border_background_rgb(&target);
@@ -408,14 +429,15 @@ pub fn fit_sdf_equations(
 
     // Phase 1: Semantic PCA Warm-Start — seed crisp geometric primitives directly from real regions!
     for reg in &semantic.regions {
-        if prims.len() >= n_prims / 2 {
+        if prims.len() >= n_prims.div_ceil(2) {
             break;
         }
-        let kind = match reg.shape_class.as_str() {
-            "stroke_bar" => PrimKind::Capsule,
-            "ring" => PrimKind::Ring,
-            "rectangle" => PrimKind::Rect,
-            _ => PrimKind::Ellipse,
+        let kinds = match reg.shape_class.as_str() {
+            "stroke_bar" => &[PrimKind::Rect, PrimKind::Capsule][..],
+            "ring" => &[PrimKind::Ring],
+            "circle_disc" | "ellipse" => &[PrimKind::Ellipse],
+            "rectangle" | "frame" => &[PrimKind::Rect],
+            _ => &[PrimKind::Ellipse, PrimKind::Rect, PrimKind::Capsule],
         };
         let grad_rgb = if reg.shading_gradient_strength >= 0.08 {
             [
@@ -426,19 +448,31 @@ pub fn fit_sdf_equations(
         } else {
             [0.0; 3]
         };
-        let mut seed = Prim {
-            kind,
-            cx: reg.cx,
-            cy: reg.cy,
-            rx: reg.major_radius,
-            ry: reg.minor_radius,
+        let (outer, inner) = (reg.major_radius / unit, reg.inner_radius / unit);
+        let ring = kinds[0] == PrimKind::Ring;
+        let seed = Prim {
+            kind: kinds[0],
+            cx: reg.cx / unit,
+            cy: reg.cy / unit,
+            rx: if ring { 0.5 * (outer + inner) } else { outer },
+            ry: if ring { 0.5 * (reg.minor_radius / unit + inner) } else { reg.minor_radius / unit },
             angle: reg.angle_deg.to_radians(),
             alpha: 0.96,
             rgb: reg.rgb,
             grad_rgb,
-            light_ang: reg.light_dir_deg.to_radians(),
+            light_ang: reg.light_dir_deg.unwrap_or(0.0).to_radians(),
+            band: if ring { (outer - inner) / (outer + inner).max(1e-6) } else { RING_BAND },
         };
-        let (delta, opt_rgb) = eval_candidate(&seed, &target, &cur);
+        // The kind that explains the picture best, not only the one the name suggests
+        let (delta, opt_rgb, mut seed) = kinds
+            .iter()
+            .map(|&kind| {
+                let p = Prim { kind, ..seed };
+                let (d, rgb) = eval_candidate(&p, &target, &cur);
+                (d, rgb, p)
+            })
+            .reduce(|a, b| if b.0 > a.0 { b } else { a })
+            .unwrap();
         if delta > 1e-4 {
             seed.rgb = opt_rgb;
             stamp_prim(&mut cur, &seed);
@@ -497,6 +531,7 @@ pub fn fit_sdf_equations(
                     rgb: [0.5; 3],
                     grad_rgb: [0.0; 3],
                     light_ang: 0.0,
+                    band: RING_BAND,
                 }
             })
             .collect();
@@ -548,10 +583,11 @@ pub fn fit_sdf_equations(
         .iter()
         .map(|p| FittedPrimitive {
             kind: p.kind,
-            cx: r3(p.cx),
-            cy: r3(p.cy),
-            rx: r3(p.rx),
-            ry: r3(p.ry),
+            cx: r3(p.cx * unit),
+            cy: r3(p.cy * unit),
+            rx: r3(p.rx * unit),
+            ry: r3(p.ry * unit),
+            band: (p.kind == PrimKind::Ring).then(|| r3((0.5 * (p.rx + p.ry) * p.band).max(0.012) * unit)),
             angle_deg: (p.angle.to_degrees().rem_euclid(180.0) * 10.0).round() / 10.0,
             alpha: (p.alpha * 100.0).round() / 100.0,
             color: rgb_to_hex(p.rgb),
@@ -559,34 +595,32 @@ pub fn fit_sdf_equations(
         })
         .collect();
 
-    // Emit clean CGRM-Canvas shader snippet for top primitives
+    // A program with only what both CGRM-Canvas and the canvas of CGRM-Lab understand:
+    // plain arithmetic, sqrt, abs, max, clamp, mix and smoothstep. (u, v) is the point seen
+    // from the shape, so turned shapes stay turned. `d` is the distance to its outline.
+    const IN_PROGRAM: usize = 7; // what fits in the 48 statements that CGRM-Lab takes
+    let snippet_primitives = fitted.len().min(IN_PROGRAM);
     let mut snippet = format!("r={:.3};g={:.3};b={:.3};", bg[0], bg[1], bg[2]);
-    for (i, p) in fitted.iter().take(8).enumerate() {
-        let m = match p.kind {
+    for p in fitted.iter().take(IN_PROGRAM) {
+        let (sa, ca) = p.angle_deg.to_radians().sin_cos();
+        let round = format!("sqrt((u/{:.3})**2+(v/{:.3})**2)-1", p.rx, p.ry);
+        let d = match p.kind {
             PrimKind::Capsule => {
-                let (sa, ca) = p.angle_deg.to_radians().sin_cos();
-                let h = (p.rx - p.ry).max(0.01);
-                format!(
-                    "m{i}=line(x,y,{:.3},{:.3},{:.3},{:.3},{:.3})*{:.2};",
-                    p.cx - ca * h, p.cy - sa * h, p.cx + ca * h, p.cy + sa * h, p.ry, p.alpha
-                )
+                let r = p.ry.min(p.rx);
+                let h = p.rx - r;
+                format!("sqrt((u-clamp(u,-{h:.3},{h:.3}))**2+v**2)-{r:.3}")
             }
-            PrimKind::Ring => format!(
-                "m{i}=ring(x,y,{:.3},{:.3},{:.3},{:.3})*{:.2};",
-                p.cx, p.cy, 0.5 * (p.rx + p.ry), (0.5 * (p.rx + p.ry) * 0.2).max(0.03), p.alpha
-            ),
-            PrimKind::Ellipse => format!(
-                "m{i}=ellipse(x,y,{:.3},{:.3},{:.3},{:.3})*{:.2};",
-                p.cx, p.cy, p.rx, p.ry, p.alpha
-            ),
-            PrimKind::Rect => format!(
-                "m{i}=rect(x,y,{:.3},{:.3},{:.3},{:.3})*{:.2};",
-                p.cx, p.cy, p.rx, p.ry, p.alpha
-            ),
+            PrimKind::Ring => format!("abs({round})*{:.3}-{:.3}", 0.5 * (p.rx + p.ry), p.band.unwrap_or(0.0)),
+            PrimKind::Ellipse => format!("({round})*{:.3}", p.rx.min(p.ry)),
+            PrimKind::Rect => format!("max(abs(u)-{:.3},abs(v)-{:.3})", p.rx, p.ry),
         };
-        snippet.push_str(&m);
+        let (dx, dy) = (format!("(x-({:.3}))", p.cx), format!("(y-({:.3}))", p.cy));
         snippet.push_str(&format!(
-            "r=mix(r,{:.3},m{i});g=mix(g,{:.3},m{i});b=mix(b,{:.3},m{i});",
+            "u={dx}*{ca:.4}+{dy}*({sa:.4});v={dy}*{ca:.4}-{dx}*({sa:.4});m=smoothstep(0.008,-0.008,{d})*{:.2};",
+            p.alpha
+        ).replace(&format!("*{ca:.4}"), &format!("*({ca:.4})")));
+        snippet.push_str(&format!(
+            "r=mix(r,{:.3},m);g=mix(g,{:.3},m);b=mix(b,{:.3},m);",
             p.rgb[0], p.rgb[1], p.rgb[2]
         ));
     }
@@ -600,6 +634,7 @@ pub fn fit_sdf_equations(
             adam_steps,
             metrics,
             primitives: fitted,
+            snippet_primitives,
             cgrm_canvas_snippet: snippet,
         },
     }

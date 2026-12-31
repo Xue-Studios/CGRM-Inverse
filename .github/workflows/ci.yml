@@ -1,0 +1,42 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: Tests (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo test --locked --release
+      - run: cargo build --locked --release
+      # The built program, not only the library. The hashes are printed so that Linux and
+      # Windows can be compared: each one brings its own sin and exp.
+      - name: Read every demo twice
+        run: |
+          mkdir -p renders
+          for d in $(./target/release/cgrm-inverse list-demos); do
+            for n in 1 2; do
+              ./target/release/cgrm-inverse demo "$d" --png "renders/$d.png" > "renders/$d-$n.json"
+            done
+            diff <(grep sha256 "renders/$d-1.json") <(grep sha256 "renders/$d-2.json")
+            echo "$d $(grep -E '"(report_sha256|total_ms)"' "renders/$d-1.json" | tr -d '\n')"
+            # Its own drawing, read back as any other picture
+            ./target/release/cgrm-inverse analyze --in "renders/$d.png" | grep '"region_count"'
+          done
+          if ./target/release/cgrm-inverse demo bauhaus_emblem --prims many; then exit 1; fi
