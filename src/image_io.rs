@@ -162,6 +162,10 @@ pub fn load_png_bytes(bytes: &[u8]) -> Result<ImageF64, String> {
         png::ColorType::GrayscaleAlpha => (2, true),
         other => return Err(format!("Unsupported PNG color type: {other:?}")),
     };
+    // The frame of an animated PNG can be smaller than the picture.
+    if raw.len() < w * h * channels {
+        return Err(format!("The PNG holds fewer pixels than the {w}x{h} it announces. Save it again as a plain PNG."));
+    }
     let color = |i: usize| -> [f64; 3] {
         let px = &raw[i * channels..];
         let at = |k: usize| px[if gray { 0 } else { k }] as f64 / 255.0;
@@ -283,11 +287,25 @@ pub fn extract_palette(img: &ImageF64, k: usize) -> Vec<(String, f64)> {
     let n = img.width * img.height;
     // An even grid of samples: one step along the whole picture fell on a few columns.
     let step = ((n as f64 / 4096.0).sqrt().ceil() as usize).max(1);
-    let mut samples: Vec<[f64; 3]> = Vec::new();
+    // The mixed colors of a soft edge are not colors of the picture: they are counted with
+    // the one they resemble, but none of them can be in the list.
+    let flat = |x: usize, y: usize| {
+        let c = img.get(x, y);
+        [(1, 0), (0, 1)].iter().all(|&(dx, dy)| {
+            [(x + dx, y + dy), (x.wrapping_sub(dx), y.wrapping_sub(dy))]
+                .iter()
+                .filter(|p| p.0 < img.width && p.1 < img.height)
+                .all(|&(a, b)| (0..3).map(|k| (img.get(a, b)[k] - c[k]).abs()).sum::<f64>() < 0.06)
+        })
+    };
+    let (mut samples, mut mixed): (Vec<[f64; 3]>, Vec<[f64; 3]>) = Default::default();
     for y in (step / 2..img.height).step_by(step) {
         for x in (step / 2..img.width).step_by(step) {
-            samples.push(img.get(x, y));
+            if flat(x, y) { samples.push(img.get(x, y)) } else { mixed.push(img.get(x, y)) }
         }
+    }
+    if samples.len() < 2 * mixed.len() {
+        samples.append(&mut mixed);
     }
     if samples.is_empty() {
         return Vec::new();
@@ -338,7 +356,38 @@ pub fn extract_palette(img: &ImageF64, k: usize) -> Vec<(String, f64)> {
         }
     }
 
-    let tot = samples.len() as f64;
+    // A color of a thin line is never flat. It is told from a mix because it is not
+    // between two colors of the list.
+    let mix_gap = |m: &[f64; 3], list: &[[f64; 3]]| -> f64 {
+        let mut gap = f64::INFINITY;
+        for a in list {
+            for b in list {
+                let d: Vec<f64> = (0..3).map(|k| b[k] - a[k]).collect();
+                let len2 = d.iter().map(|v| v * v).sum::<f64>();
+                let t = if len2 > 1e-9 { ((0..3).map(|k| (m[k] - a[k]) * d[k]).sum::<f64>() / len2).clamp(0.0, 1.0) } else { 0.0 };
+                gap = gap.min((0..3).map(|k| (m[k] - a[k] - t * d[k]).powi(2)).sum::<f64>().sqrt());
+            }
+        }
+        gap
+    };
+    while let Some(slot) = (0..k).find(|&i| counts[i] == 0) {
+        let list: Vec<[f64; 3]> = (0..k).filter(|&i| counts[i] > 0).map(|i| centers[i]).collect();
+        let Some((gap, i)) = mixed.iter().enumerate().map(|(i, m)| (mix_gap(m, &list), i)).max_by(|a, b| a.0.total_cmp(&b.0)) else { break };
+        if gap < 0.2 {
+            break;
+        }
+        centers[slot] = mixed.swap_remove(i);
+        counts[slot] = 1;
+        samples.push(centers[slot]);
+    }
+    for m in &mixed {
+        let far = |c: &[f64; 3]| (0..3).map(|k| (m[k] - c[k]).powi(2)).sum::<f64>();
+        let best = (0..k).filter(|&i| counts[i] > 0).min_by(|a, b| far(&centers[*a]).total_cmp(&far(&centers[*b])));
+        if let Some(i) = best {
+            counts[i] += 1;
+        }
+    }
+    let tot = (samples.len() + mixed.len()) as f64;
     let mut out: Vec<(String, f64)> = centers
         .iter()
         .zip(counts.iter())

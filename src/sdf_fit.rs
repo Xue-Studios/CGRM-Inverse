@@ -437,6 +437,7 @@ pub(crate) fn fit_in_square(
             "ring" => &[PrimKind::Ring],
             "circle_disc" | "ellipse" => &[PrimKind::Ellipse],
             "rectangle" | "frame" => &[PrimKind::Rect],
+            "triangle" | "convex_polygon" | "convex_shape" => &[PrimKind::Ellipse, PrimKind::Rect, PrimKind::Capsule],
             _ => &[PrimKind::Ellipse, PrimKind::Rect, PrimKind::Capsule],
         };
         let grad_rgb = if reg.shading_gradient_strength >= 0.08 {
@@ -556,11 +557,18 @@ pub(crate) fn fit_in_square(
     // Phase 3: Joint Differentiable Adam Refinement (28 steps on 64x64)
     let adam_steps = 28usize;
     let adam_target = target_hi.resize(64, 64);
+    let seeds = prims.clone();
     refine_joint_adam(&mut prims, bg, &adam_target, adam_steps);
 
-    let hi_recon = render_all(&prims, bg, render_res);
     let target_eval = target_hi.resize(render_res, render_res);
-    let metrics = compute_metrics(&target_eval, &hi_recon);
+    let mut hi_recon = render_all(&prims, bg, render_res);
+    let mut metrics = compute_metrics(&target_eval, &hi_recon);
+    // The refinement works on a small copy, and can spoil a shape that was already right.
+    let first = render_all(&seeds, bg, render_res);
+    let first_metrics = compute_metrics(&target_eval, &first);
+    if first_metrics.rmse < metrics.rmse {
+        (prims, hi_recon, metrics) = (seeds, first, first_metrics);
+    }
 
     // Pixel residual error heatmap (2.8x)
     let mut error_heatmap = ImageF64::new(render_res, render_res, [0.0; 3]);
