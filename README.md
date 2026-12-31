@@ -4,7 +4,7 @@
 
 `CGRM-Inverse` is a standalone, zero-eval, pure-Rust inverse-graphics coprocessor (`~719 KB` release binary, zero OpenCV/Python/GPU/font dependencies) built by **Xue Studios LLC**. Given **any real `.PNG` image**, it decomposes the raster pixels deterministically in **`20–115 ms`** on CPU into:
 
-1. **Perceptual CIELAB Region, Occlusion & 3D Lighting Extractor (`src/regions.rs`):** Segments foreground objects in CIELAB (`ΔE`), measures each outline to name it `circle_disc`, `ellipse`, `rectangle`, `triangle`, `stroke_bar`, `ring`, `frame`, `convex_polygon` or `concave`, fits per-region 3D directional lighting gradients (`light_dir_deg`, `shading_gradient_strength`), and reports **likely `PASSES IN FRONT OF` occlusions**: two pieces of one color with a region that hides the gap between them and sticks out on both sides.
+1. **Perceptual CIELAB Region, Occlusion & 3D Lighting Extractor (`src/regions.rs`):** Segments foreground objects in CIELAB (`ΔE`), measures each outline to name it `circle_disc`, `ellipse`, `rectangle`, `triangle`, `stroke_bar`, `ring`, `frame`, `convex_polygon` (with its corners), `convex_shape` or `concave`, fits per-region 3D directional lighting gradients (`light_dir_deg`, `shading_gradient_strength`), and reports **likely `PASSES IN FRONT OF` occlusions**: two pieces of one color with a region that hides the gap between them and sticks out on both sides.
 2. **Exact 1D Complex Fourier Contour Epicycles (`src/contour.rs`):** Runs Moore-Neighbor 8-connected boundary tracing + 64-point complex DFT ($z(t) = \sum c_k e^{i 2\pi k t}$), reconstructing crisp concave silhouettes (`contour_rmse ~ 0.002–0.009`) and overlaying them on the analysis sheet.
 3. **Gradient-Capable Joint Differentiable Adam SDF Fitter (`src/sdf_fit.rs`):** Warm-starts directly from PCA semantic regions (including 3D shading gradients) and optimizes all primitives jointly via reverse-mode compositing gradients.
 4. **Exact 2D Fourier Wave Decomposition (`src/fft2d.rs`)** + **5-Panel `1600×900` Analysis Sheet (`.PNG`)**.
@@ -35,6 +35,8 @@
 
 - **Units:** the center is `(0,0)` and `1` is half the height; `x` grows to the right and `y` down, as in `CGRM-Canvas`. Angles go clockwise from the right. The picture keeps its proportions, so a circle in a wide picture is a circle.
 - **Detail:** regions are found on a 128 x 128 grid. What is thinner than about 1% of the picture is not seen, and `warnings` says so when nothing was found in a picture that is not plain.
+- **Margin:** each region has a `margin`, about one cell of that grid or less. Sizes and positions of flat shapes are inside it.
+- **What is left out is said:** `region_count` counts every shape found, `regions` describes the 10 largest, and `warnings` names small details that were not measured and shapes that reach the edge.
 - **Transparent pictures** are read over dark or white, whichever shows them best. `warnings` says which.
 - **Occlusions** are a guess from the shapes, never a proof. Shapes that only touch are not reported.
 - **Photos and screenshots:** the equations are a rough copy. `warnings` says it when SSIM is under 0.8.

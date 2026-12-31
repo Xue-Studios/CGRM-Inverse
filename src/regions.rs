@@ -13,8 +13,18 @@ use crate::image_io::{rgb_to_hex, ImageF64};
 pub struct SemanticRegion {
     pub id: usize,
     /// "circle_disc" | "ellipse" | "rectangle" | "triangle" | "stroke_bar" | "ring" | "frame"
-    /// | "convex_polygon" | "concave"
+    /// | "convex_polygon" (see `corners`) | "convex_shape" (curved, as a half disc) | "concave"
     pub shape_class: String,
+    /// How many corners a "convex_polygon" has.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub corners: Option<usize>,
+    /// "round" | "rectangle" | "other", when the shape has a hole.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hole_shape: Option<String>,
+    /// It reaches the edge of the picture, so it may go on outside.
+    pub touches_edge: bool,
+    /// How far its position and radii can be from the true ones.
+    pub margin: f64,
     pub color: String,
     pub quadrant: String,
     pub cx: f64,
@@ -45,9 +55,14 @@ pub struct SemanticRegion {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SemanticVisionSummary {
     pub background_hex: String,
+    /// All the regions found, also those left out of the list.
     pub region_count: usize,
     /// Regions left out of the list because only the 10 largest are kept.
     pub regions_left_out: usize,
+    /// Details too small to be measured, and where the largest one is.
+    pub small_details: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub small_detail_at: Option<[f64; 2]>,
     /// Part of the border (0 to 1) that has the background color.
     pub background_share: f64,
     pub regions: Vec<SemanticRegion>,
@@ -196,6 +211,131 @@ fn ring_around(hole: &[(usize, usize)], pixels: &[(usize, usize)]) -> Option<(f6
     let r = pixels.iter().map(|p| (p.0 as f64 - x).hypot(p.1 as f64 - y)).fold(0.0, f64::max) + 0.5;
     let whole = std::f64::consts::PI * r * r - n;
     (pixels.len() as f64 > 0.6 * whole).then_some((x, y, r))
+}
+
+/// A region with the part of each pixel that it covers (0 to 1), and its moments.
+struct Cover {
+    px: Vec<(f64, f64, f64)>,
+    area: f64,
+    cx: f64,
+    cy: f64,
+    cxx: f64,
+    cyy: f64,
+    cxy: f64,
+}
+
+impl Cover {
+    fn new(px: Vec<(f64, f64, f64)>) -> Self {
+        let area = px.iter().map(|p| p.2).sum::<f64>().max(1e-9);
+        let mean = |f: &dyn Fn(&(f64, f64, f64)) -> f64| px.iter().map(|p| p.2 * f(p)).sum::<f64>() / area;
+        let (cx, cy) = (mean(&|p| p.0), mean(&|p| p.1));
+        // A pixel is a small square and not a point.
+        let own = 1.0 / 12.0;
+        let (cxx, cyy, cxy) = (mean(&|p| (p.0 - cx).powi(2)) + own, mean(&|p| (p.1 - cy).powi(2)) + own, mean(&|p| (p.0 - cx) * (p.1 - cy)));
+        Self { px, area, cx, cy, cxx, cyy, cxy }
+    }
+
+    /// Spread along the long axis and across it, and the angle of the long one.
+    fn axes(&self) -> (f64, f64, f64) {
+        let (trace, disc) = (self.cxx + self.cyy, (self.cxx - self.cyy).hypot(2.0 * self.cxy));
+        ((0.5 * (trace + disc)).max(1e-9), (0.5 * (trace - disc)).max(1e-9), 0.5 * (2.0 * self.cxy).atan2(self.cxx - self.cyy))
+    }
+
+    /// Spread along a direction.
+    fn along(&self, ang: f64) -> f64 {
+        let (s, c) = ang.sin_cos();
+        (self.cxx * c * c + self.cyy * s * s + 2.0 * self.cxy * s * c).max(1e-9)
+    }
+
+    /// Part of the area where the region and a drawn shape are not the same. `ideal`
+    /// gives how much of a pixel the shape covers, from its center and axes.
+    fn mismatch(&self, ang: f64, ideal: impl Fn(f64, f64) -> f64) -> f64 {
+        let (s, c) = ang.sin_cos();
+        let (mut off, mut whole) = (0.0, 0.0);
+        for &(x, y, t) in &self.px {
+            let (dx, dy) = (x - self.cx, y - self.cy);
+            let want = ideal(dx * c + dy * s, dy * c - dx * s);
+            off += (t - want).abs();
+            whole += want;
+        }
+        // What the shape covers beyond the pixels of the region counts as well.
+        (off + (self.area - whole).abs()) / self.area
+    }
+
+    /// Half axes and angle of the ellipse with the same spread, and how badly it fits.
+    fn as_ellipse(&self) -> (f64, f64, f64, f64) {
+        let (l1, l2, ang) = self.axes();
+        let (a, b) = (2.0 * l1.sqrt(), 2.0 * l2.sqrt());
+        let fit = self.mismatch(ang, |u, v| {
+            let q = (u / a).hypot(v / b).max(1e-6);
+            let slope = (u / (a * a)).hypot(v / (b * b)) / q;
+            (0.5 - (q - 1.0) / slope.max(1e-6)).clamp(0.0, 1.0)
+        });
+        (a, b, ang, fit)
+    }
+
+    /// The same for a rectangle. Its angle comes from the spread, or from `side` when it
+    /// is too square for that.
+    fn as_rectangle(&self, side: f64) -> (f64, f64, f64, f64) {
+        let (l1, l2, main) = self.axes();
+        let ang = if l1 > 1.15 * l2 { main } else { side };
+        let half = |a: f64| (3.0 * self.along(a)).sqrt();
+        let (a, b) = (half(ang), half(ang + std::f64::consts::FRAC_PI_2));
+        let fit = self.mismatch(ang, |u, v| (a + 0.5 - u.abs()).clamp(0.0, 1.0) * (b + 0.5 - v.abs()).clamp(0.0, 1.0));
+        if a >= b { (a, b, ang, fit) } else { (b, a, ang + std::f64::consts::FRAC_PI_2, fit) }
+    }
+}
+
+/// Corners of the polygon that explains a convex outline, if eight or fewer are enough.
+/// Pixels cut the corners: a short side is taken away by carrying its neighbours on until
+/// they meet, and a corner that hardly turns is dropped.
+fn corners(outline: &[(f64, f64)]) -> Option<usize> {
+    let area = |p: &[(f64, f64)]| 0.5 * (0..p.len()).map(|i| { let (a, b) = (p[i], p[(i + 1) % p.len()]); a.0 * b.1 - b.0 * a.1 }).sum::<f64>().abs();
+    let meet = |a: (f64, f64), b: (f64, f64), c: (f64, f64), d: (f64, f64)| {
+        // The line from a through b, and the one from d through c
+        let (u, v) = ((b.0 - a.0, b.1 - a.1), (c.0 - d.0, c.1 - d.1));
+        let turn = u.0 * v.1 - u.1 * v.0;
+        let t = ((c.0 - b.0) * v.1 - (c.1 - b.1) * v.0) / turn;
+        (turn.abs() > 1e-9 && t > 0.0).then_some((b.0 + u.0 * t, b.1 + u.1 * t))
+    };
+    let mut p = outline.to_vec();
+    let whole = area(&p);
+    while p.len() > 3 {
+        let n = p.len();
+        let at = |i: usize| p[i % n];
+        let mut best: (f64, usize, Option<(f64, f64)>) = (f64::INFINITY, 0, None);
+        for i in 0..n {
+            let drop = area(&[at(i + n - 1), at(i), at(i + 1)]);
+            if drop < best.0 {
+                best = (drop, i, None);
+            }
+            if let Some(x) = meet(at(i + n - 1), at(i), at(i + 1), at(i + 2)) {
+                let grow = area(&[at(i), x, at(i + 1)]);
+                if grow < best.0 {
+                    best = (grow, i, Some(x));
+                }
+            }
+        }
+        if best.0 > 0.007 * whole + 2.0 {
+            break;
+        }
+        match best {
+            (_, i, None) => { p.remove(i); }
+            (_, i, Some(x)) => {
+                p[i] = x;
+                p.remove((i + 1) % n);
+            }
+        }
+    }
+    // An arc also ends up as a few sides. It gives itself away by several gentle turns.
+    let change = (area(&p) - whole).abs();
+    let n = p.len();
+    let gentle = (0..n).filter(|&i| {
+        let (a, b, c) = (p[(i + n - 1) % n], p[i], p[(i + 1) % n]);
+        let turn = ((c.1 - b.1).atan2(c.0 - b.0) - (b.1 - a.1).atan2(b.0 - a.0)).to_degrees();
+        ((turn + 540.0).rem_euclid(360.0) - 180.0).abs() < 40.0
+    }).count();
+    (n <= 8 && (n == 4 || gentle < 2) && change < 0.025 * whole + 4.0).then_some(n)
 }
 
 /// The soft edge between two colors is not an object. Its pixels go to the side they
@@ -381,6 +521,7 @@ pub(crate) fn extract_regions(src: &ImageF64, unit: f64, share: f64) -> Semantic
     let mut visited = vec![false; n * n];
     let mut owner = vec![0usize; n * n]; // 1-indexed region id per pixel for occlusion proofs
     let mut raw_regions: Vec<(Vec<(usize, usize)>, [f64; 3])> = Vec::new();
+    let mut tiny: Vec<Vec<(usize, usize)>> = Vec::new();
 
     for sy in 0..n {
         for sx in 0..n {
@@ -432,7 +573,11 @@ pub(crate) fn extract_regions(src: &ImageF64, unit: f64, share: f64) -> Semantic
                 }
             }
 
-            if pixels.len() >= (n * n) / 420 {
+            if pixels.len() < (n * n) / 420 {
+                if pixels.len() >= 5 {
+                    tiny.push(pixels);
+                }
+            } else {
                 let inv = 1.0 / pixels.len() as f64;
                 let mean = [sum_rgb[0] * inv, sum_rgb[1] * inv, sum_rgb[2] * inv];
                 raw_regions.push((pixels, mean));
@@ -443,7 +588,27 @@ pub(crate) fn extract_regions(src: &ImageF64, unit: f64, share: f64) -> Semantic
     absorb_edges(&mut raw_regions, &img, bg, n);
     join_shaded(&mut raw_regions, &labs, n, local_step_de);
     raw_regions.sort_by(|a, b| b.0.len().cmp(&a.0.len()));
-    let regions_left_out = raw_regions.len().saturating_sub(10);
+    // A small piece that touches a region is a bit of its soft edge. The others are details
+    // of the picture: they used to be left out without a word.
+    let mut taken = vec![false; n * n];
+    for (px, _) in &raw_regions {
+        for &(x, y) in px {
+            taken[y * n + x] = true;
+        }
+    }
+    let to_picture = |v: f64| (((v + 0.5) * 2.0 / n as f64 - 1.0) * unit * 100.0).round() / 100.0;
+    tiny.retain(|px| {
+        !px.iter().any(|&(x, y)| {
+            (y.saturating_sub(2)..(y + 3).min(n)).any(|b| (x.saturating_sub(2)..(x + 3).min(n)).any(|a| taken[b * n + a]))
+        })
+    });
+    let small_details = tiny.len();
+    let small_detail_at = tiny.iter().max_by_key(|px| px.len()).map(|px| {
+        let mean = |f: fn(&(usize, usize)) -> usize| px.iter().map(|p| f(p) as f64).sum::<f64>() / px.len() as f64;
+        [to_picture(mean(|p| p.0)), to_picture(mean(|p| p.1))]
+    });
+    let found = raw_regions.len();
+    let regions_left_out = found.saturating_sub(10);
     raw_regions.truncate(10);
 
     for (rid, (pixels, _)) in raw_regions.iter().enumerate() {
@@ -456,8 +621,42 @@ pub(crate) fn extract_regions(src: &ImageF64, unit: f64, share: f64) -> Semantic
     let mut regions = Vec::new();
     let mut contours = Vec::new();
 
-    for (rid, (pixels, mean_rgb)) in raw_regions.iter().enumerate() {
+    for (rid, (pixels, seen_rgb)) in raw_regions.iter().enumerate() {
         let id = rid + 1;
+        let mine = |x: usize, y: usize| owner[y * n + x] == id;
+        let around8 = |x: usize, y: usize| (y.saturating_sub(1)..(y + 2).min(n)).flat_map(move |b| (x.saturating_sub(1)..(x + 2).min(n)).map(move |a| (a, b)));
+        // The color of the region is that of its inside: its edge is mixed with others.
+        let inner: Vec<(usize, usize)> = pixels.iter().copied().filter(|&(x, y)| around8(x, y).all(|(a, b)| mine(a, b))).collect();
+        let core = if inner.is_empty() { pixels } else { &inner };
+        let mean_of = |px: &mut dyn Iterator<Item = (usize, usize)>| {
+            let (mut sum, mut k) = ([0.0; 3], 0.0);
+            for (x, y) in px {
+                let c = img.get(x, y);
+                k += 1.0;
+                (0..3).for_each(|i| sum[i] += c[i]);
+            }
+            (k > 0.0).then(|| sum.map(|v| v / k))
+        };
+        let mean_rgb = &mean_of(&mut core.iter().copied()).unwrap_or(*seen_rgb);
+        let mut is_core = vec![false; n * n];
+        core.iter().for_each(|&(x, y)| is_core[y * n + x] = true);
+        // How much of a pixel the region covers, told by its color between that of the
+        // region nearby and that of the ground.
+        let covered = |x: usize, y: usize| -> f64 {
+            if is_core[y * n + x] || around8(x, y).any(|(a, b)| owner[b * n + a] != 0 && !mine(a, b)) {
+                return if mine(x, y) { 1.0 } else { 0.0 };
+            }
+            let nearby = (y.saturating_sub(2)..(y + 3).min(n)).flat_map(|b| (x.saturating_sub(2)..(x + 3).min(n)).map(move |a| (a, b))).filter(|&(a, b)| is_core[b * n + a]);
+            let c = mean_of(&mut nearby.into_iter()).unwrap_or(*mean_rgb);
+            let d = [c[0] - bg[0], c[1] - bg[1], c[2] - bg[2]];
+            let p = img.get(x, y);
+            let len2 = d.iter().map(|v| v * v).sum::<f64>().max(1e-9);
+            ((0..3).map(|k| (p[k] - bg[k]) * d[k]).sum::<f64>() / len2).clamp(0.0, 1.0)
+        };
+        let mut reach: Vec<(usize, usize)> = pixels.iter().copied().chain(pixels.iter().flat_map(|&(x, y)| around8(x, y)).filter(|&(a, b)| owner[b * n + a] == 0)).collect();
+        reach.sort_unstable();
+        reach.dedup();
+        let body = Cover::new(reach.iter().map(|&(x, y)| (x as f64, y as f64, covered(x, y))).collect());
         let cnt = pixels.len() as f64;
         let pts: Vec<(f64, f64, [f64; 3])> = pixels
             .iter()
@@ -470,35 +669,17 @@ pub(crate) fn extract_regions(src: &ImageF64, unit: f64, share: f64) -> Semantic
             })
             .collect();
 
-        let mut cx = pts.iter().map(|p| p.0).sum::<f64>() / cnt;
-        let mut cy = pts.iter().map(|p| p.1).sum::<f64>() / cnt;
+        let place = |v: f64| (v + 0.5) * 2.0 / n as f64 - 1.0;
+        let (mut cx, mut cy) = (place(body.cx), place(body.cy));
 
-        // PCA covariance + linear luminance gradient fit (detects 3D lighting direction!)
-        let (mut cxx, mut cyy, mut cxy) = (0.0, 0.0, 0.0);
+        // Linear luminance gradient fit (detects 3D lighting direction!)
         let mean_luma = 0.2126 * mean_rgb[0] + 0.7152 * mean_rgb[1] + 0.0722 * mean_rgb[2];
         let (mut glx, mut gly) = (0.0, 0.0);
-
         for &(x, y, c) in &pts {
-            let dx = x - cx;
-            let dy = y - cy;
-            cxx += dx * dx;
-            cyy += dy * dy;
-            cxy += dx * dy;
             let dl = (0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2]) - mean_luma;
-            glx += dx * dl;
-            gly += dy * dl;
+            glx += (x - cx) * dl;
+            gly += (y - cy) * dl;
         }
-        cxx /= cnt;
-        cyy /= cnt;
-        cxy /= cnt;
-
-        let trace = cxx + cyy;
-        let disc = ((cxx - cyy).powi(2) + 4.0 * cxy * cxy).sqrt();
-        let lam1 = (0.5 * (trace + disc)).max(1e-6);
-        let lam2 = (0.5 * (trace - disc)).max(1e-6);
-
-        let theta = 0.5 * (2.0 * cxy).atan2(cxx - cyy);
-        let angle_deg = theta.to_degrees().rem_euclid(180.0);
 
         // The shape with its holes filled, and the smallest rectangle around it
         let mut mask = vec![false; n * n];
@@ -538,46 +719,96 @@ pub(crate) fn extract_regions(src: &ImageF64, unit: f64, share: f64) -> Semantic
             + (rgb_light[2] - rgb_dark[2]).powi(2))
             .sqrt();
 
-        let round = (fill_ratio - std::f64::consts::FRAC_PI_4).abs() < 0.06 && solidity > 0.9;
+        // The region with its hole filled, against the shapes it could be
+        let in_hole: std::collections::HashSet<(usize, usize)> = hole.iter().copied().collect();
+        let whole = if hole.is_empty() {
+            None
+        } else {
+            let mut px: Vec<(f64, f64, f64)> = reach.iter().filter(|p| !in_hole.contains(p)).map(|&(x, y)| {
+                let rim = around8(x, y).any(|p| in_hole.contains(&p));
+                (x as f64, y as f64, if rim { 1.0 } else { covered(x, y) })
+            }).collect();
+            px.extend(hole.iter().map(|&(x, y)| (x as f64, y as f64, 1.0)));
+            Some(Cover::new(px))
+        };
+        let full = whole.as_ref().unwrap_or(&body);
+        // A small shape has more edge for its area, and so more doubt.
+        let slack = 0.02 + 0.09 / full.area.sqrt();
+        let (ea, eb, e_ang, e_off) = full.as_ellipse();
+        let (ra, rb, r_ang, r_off) = full.as_rectangle(rect_angle);
+        let is_round = e_off < 0.02 + slack;
+        let is_rect = r_off < 0.05 + slack && fill_ratio > 0.85;
+        let hole_shape = has_inner_hole.then(|| {
+            let h = Cover::new(hole.iter().map(|&(x, y)| (x as f64, y as f64, 1.0)).collect());
+            let (_, _, _, side) = smallest_rect(&hull(centers(&hole)));
+            let slack = 0.06 + 0.6 / h.area.sqrt();
+            let (off, square) = (h.as_ellipse().3, h.as_rectangle(side).3);
+            if off < slack && off < square { "round" } else if square < slack { "rectangle" } else { "other" }
+        });
         // A ring that something covers in part keeps its round hole: from there it can be
         // told how far it reached.
-        let covered_ring = if has_inner_hole && !round { ring_around(&hole, pixels) } else { None };
-        let shape_class = if has_inner_hole {
-            if round || covered_ring.is_some() { "ring" } else if fill_ratio > 0.9 { "frame" } else { "concave" }
+        let covered_ring = if hole_shape == Some("round") && !is_round && !is_rect { ring_around(&hole, pixels) } else { None };
+        let mut sides = None;
+        let shape_class = if covered_ring.is_some() || (is_round && hole_shape == Some("round")) {
+            "ring"
+        } else if is_rect && hole_shape == Some("rectangle") {
+            "frame"
         } else if solidity < 0.88 {
             "concave"
-        } else if round && aspect < 4.0 {
-            if aspect <= 1.12 { "circle_disc" } else { "ellipse" }
-        } else if aspect >= 2.1 {
+        } else if is_round && e_off < r_off {
+            if ea <= 1.06 * eb { "circle_disc" } else { "ellipse" }
+        } else if aspect >= 2.1 && (fill_ratio >= 0.8 || is_rect || (short < 4.0 && fill_ratio > 0.6)) {
             "stroke_bar"
-        } else if fill_ratio >= 0.9 {
+        } else if is_rect {
             "rectangle"
-        } else if fill_ratio < 0.62 {
-            "triangle"
         } else {
-            "convex_polygon"
+            sides = corners(&around);
+            match sides {
+                Some(3) => "triangle",
+                Some(_) => "convex_polygon",
+                None => "convex_shape",
+            }
         };
-        // For a full ellipse, half the axis is twice the spread of its points. For the
-        // rest, the sides of the rectangle say more.
-        let (major_r, minor_r, angle_deg) = match shape_class {
+        if shape_class != "convex_polygon" {
+            sides = None;
+        }
+        // A shape that fits is measured by its spread, finer than a pixel. For the rest,
+        // the sides of the rectangle around it say more.
+        let q = 1.0 - body.area / full.area; // what the hole takes of the whole
+        let (major_r, minor_r, angle_deg, fine) = match shape_class {
             "ring" if covered_ring.is_some() => {
                 let (x, y, r) = covered_ring.unwrap();
-                (cx, cy) = ((x + 0.5) * to_unit - 1.0, (y + 0.5) * to_unit - 1.0);
-                (r * to_unit, r * to_unit, 0.0)
+                (cx, cy) = (place(x), place(y));
+                (r * to_unit, r * to_unit, 0.0, false)
             }
             "circle_disc" => {
-                let r = (filled / std::f64::consts::PI).sqrt() * to_unit;
-                (r, r, 0.0)
+                let r = (full.area / std::f64::consts::PI).sqrt() * to_unit;
+                (r, r, 0.0, true)
             }
-            "ellipse" => (2.0 * lam1.sqrt(), 2.0 * lam2.sqrt(), angle_deg),
-            "ring" if aspect <= 1.05 => (long * to_unit, short * to_unit, 0.0),
-            _ => (long * to_unit, short * to_unit, rect_angle.to_degrees().rem_euclid(if aspect < 1.03 { 90.0 } else { 180.0 })),
+            "ring" if ea <= 1.06 * eb => {
+                let r = (full.area / std::f64::consts::PI).sqrt() * to_unit;
+                (r, r, 0.0, true)
+            }
+            "ellipse" | "ring" => (ea * to_unit, eb * to_unit, e_ang.to_degrees().rem_euclid(180.0), true),
+            "rectangle" | "frame" | "stroke_bar" if is_rect => {
+                (ra * to_unit, rb * to_unit, r_ang.to_degrees().rem_euclid(if ra < 1.03 * rb { 90.0 } else { 180.0 }), true)
+            }
+            _ => (long * to_unit, short * to_unit, rect_angle.to_degrees().rem_euclid(if aspect < 1.03 { 90.0 } else { 180.0 }), false),
         };
+        let angle_deg = if angle_deg > 179.95 { 0.0 } else { angle_deg };
         let inner_radius = match (shape_class, covered_ring) {
             ("ring", Some(_)) => (hole.len() as f64 / std::f64::consts::PI).sqrt() * to_unit,
-            ("ring", None) => major_r * (hole.len() as f64 / filled).sqrt(),
+            ("ring", None) => major_r * q.max(0.0).sqrt(),
             _ => 0.0,
         };
+        // The picture inside the square: outside it there is only added ground.
+        let tall = n as f64 / unit;
+        let wide = share * (n * n) as f64 / tall;
+        let edge = |v: usize, size: f64| {
+            let start = 0.5 * (n as f64 - size);
+            (v as f64) < start + 1.0 || v as f64 + 1.0 > start + size - 1.0
+        };
+        let touches_edge = pixels.iter().filter(|&&(x, y)| edge(x, wide) || edge(y, tall)).count() > 2;
 
         // Extract exact 1D Fourier contour epicycles for top 5 regions!
         if rid < 5 {
@@ -593,6 +824,10 @@ pub(crate) fn extract_regions(src: &ImageF64, unit: f64, share: f64) -> Semantic
         regions.push(SemanticRegion {
             id,
             shape_class: shape_class.into(),
+            corners: sides,
+            hole_shape: hole_shape.map(String::from),
+            touches_edge,
+            margin: r3((if fine { 0.4 } else { 1.0 } * to_unit * unit).max(0.001)),
             color: rgb_to_hex(*mean_rgb),
             quadrant: quadrant_label(cx, cy),
             cx: r3(cx * unit),
@@ -601,7 +836,7 @@ pub(crate) fn extract_regions(src: &ImageF64, unit: f64, share: f64) -> Semantic
             minor_radius: r3(minor_r * unit),
             angle_deg: (angle_deg * 10.0).round() / 10.0,
             aspect_ratio: (aspect * 100.0).round() / 100.0,
-            area_pct: ((cnt / total_px / share) * 1000.0).round() / 10.0,
+            area_pct: ((body.area / total_px / share) * 1000.0).round() / 10.0,
             fill_ratio: (fill_ratio * 100.0).round() / 100.0,
             has_inner_hole,
             inner_radius: r3(inner_radius * unit),
@@ -671,8 +906,10 @@ pub(crate) fn extract_regions(src: &ImageF64, unit: f64, share: f64) -> Semantic
 
     SemanticVisionSummary {
         background_hex: rgb_to_hex(bg),
-        region_count: regions.len(),
+        region_count: found,
         regions_left_out,
+        small_details,
+        small_detail_at,
         background_share: (background_share * 100.0).round() / 100.0,
         regions,
         relations,

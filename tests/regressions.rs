@@ -216,3 +216,80 @@ fn a_ring_covered_in_part_is_still_a_ring() {
     assert_eq!(r.sdf_fit.num_primitives, 3);
     assert!(r.sdf_fit.metrics.ssim > 0.95, "{}", r.sdf_fit.metrics.ssim);
 }
+
+/// Distance to a regular polygon of `n` sides (negative inside).
+fn polygon(x: f64, y: f64, n: usize, r: f64, turn: f64) -> f64 {
+    let step = std::f64::consts::TAU / n as f64;
+    let apothem = r * (step / 2.0).cos();
+    (0..n).map(|k| { let a = turn + step * (k as f64 + 0.5); x * a.cos() + y * a.sin() - apothem }).fold(f64::MIN, f64::max)
+}
+
+#[test]
+fn a_shape_is_not_called_what_it_only_resembles() {
+    let one = |f: &dyn Fn(f64, f64) -> bool| {
+        let r = read(&draw(512, 512, |x, y| on(DARK, GOLD, f(x, y))));
+        assert_eq!(r.semantic.regions.len(), 1);
+        r.semantic.regions[0].clone()
+    };
+    for turn in [0.2, 1.1, 2.9] {
+        let (s, c) = f64::sin_cos(turn);
+        assert_eq!(one(&|x, y| x.hypot(y) < 130.0 && x * c + y * s < 0.0).shape_class, "convex_shape", "half a disc");
+        assert_eq!(one(&|x, y| x.hypot(y) < 150.0 && x * c + y * s < 0.0 && y * c - x * s < 0.0).shape_class, "convex_shape", "a quarter of a disc");
+        for n in [5, 6] {
+            let o = one(&|x, y| polygon(x, y, n, 140.0, turn) < 0.0);
+            assert_eq!((o.shape_class.as_str(), o.corners), ("convex_polygon", Some(n)));
+        }
+    }
+    let o = one(&|x, y| x.abs() / 210.0 + y.abs() / 70.0 < 1.0);
+    assert_eq!((o.shape_class.as_str(), o.corners), ("convex_polygon", Some(4)));
+}
+
+#[test]
+fn a_ring_needs_a_round_hole_in_a_round_shape() {
+    let square = |x: f64, y: f64, a: f64| x.abs().max(y.abs()) < a;
+    let r = read(&draw(512, 512, |x, y| on(DARK, GOLD, square(x, y, 150.0) && x.hypot(y) > 70.0)));
+    let o = &r.semantic.regions[0];
+    assert_eq!((o.shape_class.as_str(), o.hole_shape.as_deref()), ("rectangle", Some("round")));
+    close(o.major_radius, 150.0 / 256.0, o.margin);
+    let r = read(&draw(512, 512, |x, y| on(DARK, GOLD, x.hypot(y) < 150.0 && !square(x, y, 70.0))));
+    let o = &r.semantic.regions[0];
+    assert_eq!(o.shape_class, "circle_disc");
+    assert!(o.hole_shape.is_some() && o.hole_shape.as_deref() != Some("round"));
+}
+
+#[test]
+fn sizes_stay_inside_their_margin() {
+    for a in [40.0, 63.0, 77.0, 90.0, 102.0, 131.0, 150.0] {
+        for round in [false, true] {
+            let r = read(&draw(512, 512, |x, y| on(DARK, GOLD, if round { x.hypot(y) < a } else { x.abs().max(y.abs()) < a })));
+            let o = &r.semantic.regions[0];
+            assert!(o.margin < 0.02);
+            close(o.major_radius, a / 256.0, o.margin / 2.0);
+            close(o.minor_radius, a / 256.0, o.margin / 2.0);
+        }
+    }
+}
+
+#[test]
+fn what_is_left_out_is_said() {
+    let r = read(&draw(512, 512, |x, y| {
+        let dots = y.abs() < 12.0 && (0..4).any(|k| (x - 60.0 - 45.0 * k as f64).hypot(y) < 9.0);
+        if dots { BLUE } else { on(DARK, GOLD, (x + 110.0).hypot(y) < 90.0) }
+    }));
+    assert_eq!((r.semantic.region_count, r.semantic.small_details), (1, 4));
+    assert!(r.warnings.iter().any(|w| w.contains("4 small details")), "{:?}", r.warnings);
+    // Twenty-five dots are twenty-five, though ten are described
+    let near = |v: f64| (v / 90.0).round().clamp(-2.0, 2.0) * 90.0;
+    let r = read(&draw(512, 512, |x, y| on(DARK, GOLD, (x - near(x)).hypot(y - near(y)) < 28.0)));
+    assert_eq!((r.semantic.region_count, r.semantic.regions.len()), (25, 10));
+    // A disc cut by the edge of the picture is not a whole shape
+    let r = read(&draw(512, 512, |x, y| on(DARK, GOLD, (x - 244.0).hypot(y) < 120.0)));
+    assert!(r.semantic.regions[0].touches_edge);
+    assert!(r.warnings.iter().any(|w| w.contains("edge of the picture")), "{:?}", r.warnings);
+}
+
+#[test]
+fn a_long_note_with_accents_does_not_stop_the_sheet() {
+    let img = draw(300, 300, |x, y| on(DARK, GOLD, x.hypot(y) < 80.0));
+    assert!(analyze_image(&img, &"Año ñandú ".repeat(40), 320, 12, true).unwrap().sheet_png.is_some());
+}

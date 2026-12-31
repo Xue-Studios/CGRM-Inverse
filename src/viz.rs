@@ -294,10 +294,10 @@ pub fn render_inverse_sheet_png(
         draw_text(&mut img, rx0 + 22, ry0 + 222 + i as i32 * 24, &line, 2, [203, 213, 225]);
     }
     if let Some(occ) = report.semantic.occlusions.first() {
-        let cut = if occ.len() > 88 { &occ[..88] } else { occ.as_str() };
+        let cut: String = occ.chars().take(88).collect();
         draw_text(&mut img, rx0 + 22, ry0 + 324, &format!("OCC: {cut}"), 2, [110, 231, 183]);
     } else if let Some(rel) = report.semantic.relations.first() {
-        let cut = if rel.len() > 88 { &rel[..88] } else { rel.as_str() };
+        let cut: String = rel.chars().take(88).collect();
         draw_text(&mut img, rx0 + 22, ry0 + 324, &format!("REL: {cut}"), 2, [110, 231, 183]);
     }
 

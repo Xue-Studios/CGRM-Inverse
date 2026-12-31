@@ -95,6 +95,13 @@ pub fn analyze_image(
     if semantic.regions_left_out > 0 {
         warnings.push(format!("{} smaller regions are not in the list.", semantic.regions_left_out));
     }
+    if let Some([x, y]) = semantic.small_detail_at.filter(|_| !semantic.regions.is_empty()) {
+        warnings.push(format!("{} small details were seen but not measured, the largest near ({x:+.2},{y:+.2}).", semantic.small_details));
+    }
+    let cut: Vec<String> = semantic.regions.iter().filter(|r| r.touches_edge).map(|r| format!("R{}", r.id)).collect();
+    if !cut.is_empty() {
+        warnings.push(format!("At the edge of the picture, and perhaps going on outside: {}. What is measured is the part in sight.", cut.join(", ")));
+    }
     if sdf_out.result.metrics.ssim < 0.8 {
         warnings.push(format!("The equations are a rough copy (SSIM {:.2}): do not describe the picture from them alone.", sdf_out.result.metrics.ssim));
     }
